@@ -1,0 +1,736 @@
+---
+title: "Causal effect of physical activity on depression using NHANES: Naive vs PS/IPTW vs G-computation
+  vs DR"
+author: "Boteng ZHU, Rafke Niemans and Sophie YAM"
+output:
+  pdf_document:
+    number_sections: true
+    toc: true
+    toc_depth: 2
+  html_document: default
+fontsize: 11pt
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE
+)
+```
+
+
+```{r}
+library(tidyverse)
+library(NHANES) # Dataset
+library(cobalt) # for SMD
+library(broom) # tidying
+library(dagitty) # DAG specification
+library(ggdag) # DAG plotting
+
+
+data("NHANES")
+```
+# Research question & overview
+
+We use NHANES dataset from American CDC to demonstrate these statistical concepts. A substantial body of stduies has confirmed the effect of physical activity on depressive symptoms, with several plausible confounders. We therefore let the binary variable of respondents' regular physical activity as exposure (A) and the binary variable of their depressive symptoms as outcome (Y). In the meantime, age, gender, educational attainment, household income, marital status as confounders. 
+Apart from this, we chose other variables as confounders (smoke, alcohol consumption, TV screen time, marijuana use) as well by using the method in the appendix (see details in appendix). In this analysis, we will compare four estimators of the average treatment effect (ATE) of physical activity on depression, which are Naive model, IPTW by using propensity score weighting, outcome regression, and Double Robust.
+
+```{r}
+## 1. Define DAG
+library(dagitty)
+
+dag_pa_dep <- dagitty("
+dag {
+  age
+  gender
+  educ
+  income
+  marital
+  smoke
+  alcohol
+  TVscreentime
+  marijuana
+  A
+  Y
+  U [latent]
+
+  age              -> A
+  gender           -> A
+  educ             -> A
+  income           -> A
+  marital          -> A
+  smoke            -> A
+  alcohol          -> A
+  TVscreentime     -> A
+  marijuana        -> A
+
+  age              -> Y
+  gender           -> Y
+  educ             -> Y
+  income           -> Y
+  smoke            -> Y
+  alcohol          -> Y
+  TVscreentime     -> Y
+  marijuana        -> Y
+
+  A -> Y
+  U -> A
+  U -> Y
+}
+")
+
+coordinates(dag_pa_dep) <- list(
+  x = c(
+    age = 0,
+    gender = 0,
+    marital = 0,
+    smoke = 0,
+    alcohol = 0,
+    TVscreentime = 0,
+    marijuana = 0,
+    income = 0,
+    educ = 0,
+    A = 3,
+    U = 3,
+    Y = 6
+  ),
+  y = c(
+    educ = 5,
+    income = 4,
+    age = 3,
+    gender = 2,
+    marital = 1,
+    smoke = -1,
+    alcohol = -2,
+    TVscreentime = -3,
+    marijuana = -4,
+    A = 0,
+    U = 3,
+    Y = 0
+  )
+)
+
+plot(
+  dag_pa_dep,
+  lwd = 1,
+  cex = 1
+)
+
+```
+
+# DAG
+
+A simple DAG is represented above, age, gender, education, income, sleep, smoke, alcohol consumption, TV screen time, marijuana use, and self_rated_health match up with the above mentioned observed confounders. U is the unmeasured confounders. A data cleaning for all chosen variables is done in which we qualify our respondents who are only above 20 years old and also reduce Y into a binary categorical variable.
+```{r}
+nh <- NHANES %>%
+  select(
+    Depressed, # outcome
+    PhysActive, # exposure
+    Age,
+    Gender,
+    Education,
+    HHIncomeMid,
+    BMI,
+    SleepTrouble,
+    SmokeNow, # new: smoking status CIE
+    AlcoholDay, # new: alcohol consumption per day CIE
+    TVHrsDay, # new: TV / screen time per day CIE
+    Marijuana, # new: marijuana use CIE
+    HealthGen, # new: self-rated general health CIE
+    Race1, # new: Race
+    MaritalStatus, # new: Marital Status
+    SexOrientation # new: Sexual Orientation
+  )
+```
+
+```{r}
+library(dplyr)
+
+nh_clean <- nh %>%
+  filter(Age >= 20) %>% # adults
+  filter(
+    !is.na(Depressed),
+    PhysActive %in% c("Yes", "No"),
+    !is.na(Age),
+    !is.na(Gender),
+    !is.na(Education),
+    !is.na(HHIncomeMid),
+    !is.na(BMI),
+    SleepTrouble %in% c("Yes", "No"),
+    SmokeNow %in% c("Yes", "No"),
+    !is.na(AlcoholDay),
+    !is.na(TVHrsDay),
+    Marijuana %in% c("Yes", "No"),
+    !is.na(HealthGen),
+    !is.na(Race1),
+    !is.na(MaritalStatus),
+    !is.na(SexOrientation)
+  ) %>%
+  mutate(
+    # exposure: physical activity
+    A = if_else(PhysActive == "Yes", 1L, 0L),
+
+    # outcome: depressive symptoms
+    Y = if_else(Depressed %in% c("Several", "Majority", "AlmostAll"), 1L, 0L),
+
+    # covariates (original set)
+    age = Age,
+    gender = factor(Gender),
+    educ = factor(Education),
+    income = HHIncomeMid,
+    bmi = BMI,
+    sleep = factor(SleepTrouble),
+
+    # new covariates (by change in estimate)
+    smoke = factor(SmokeNow),
+    alcohol = AlcoholDay,
+    TVscreentime = TVHrsDay,
+    marijuana = factor(Marijuana),
+    self_rated_health = factor(HealthGen),
+
+    # Additional covariates
+    race = factor(Race1),
+    marital = factor(MaritalStatus),
+    sex_orient = factor(SexOrientation)
+  )
+
+dat <- nh_clean %>%
+  select(
+    Y, A,
+    age, gender, educ, income, bmi, sleep,
+    smoke, alcohol, TVscreentime, marijuana, self_rated_health,
+    race, marital, sex_orient
+  )
+
+summary(dat)
+
+library(car)
+
+vif_model <- glm(
+  A ~ age + gender + educ + income + marital + smoke + TVscreentime + marijuana + alcohol,
+  data = dat,
+  family = binomial
+)
+
+vif_values <- vif(vif_model)
+vif_values
+
+
+dat %>%
+  mutate(
+    A_lab = factor(
+      A,
+      levels = c(0, 1),
+      labels = c("Not active", "Physically active")
+    )
+  ) %>%
+  group_by(A_lab) %>%
+  summarise(
+    n = n(),
+    prev_depress = mean(Y, na.rm = TRUE),
+    mean_age = mean(age, na.rm = TRUE),
+    mean_bmi = mean(bmi, na.rm = TRUE),
+    mean_income = mean(income, na.rm = TRUE),
+    prop_smoke = mean(smoke == "Yes", na.rm = TRUE),
+    mean_alcohol = mean(alcohol, na.rm = TRUE),
+    mean_TVscreen = mean(TVscreentime, na.rm = TRUE),
+    prop_marijuana = mean(marijuana == "Yes", na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# logistic model without any covariates
+fit_naive <- glm(Y ~ A, data = dat, family = binomial)
+
+summary(fit_naive)
+
+# predicted risks under A=1 and A=0
+new_A1 <- data.frame(A = 1)
+new_A0 <- data.frame(A = 0)
+
+p1_naive <- predict(fit_naive, newdata = new_A1, type = "response")
+p0_naive <- predict(fit_naive, newdata = new_A0, type = "response")
+
+# risk difference: P(Y=1|A=1) - P(Y=1|A=0)
+est_naive <- as.numeric(p1_naive - p0_naive)
+est_naive
+
+```
+
+# Group representation
+
+Race and sexual orientation were initially included in the covariate set. 
+https://digitalcommons.wku.edu/cgi/viewcontent.cgi?article=3377&context=ijes
+https://pmc.ncbi.nlm.nih.gov/articles/PMC9923398/ 
+
+
+https://www.semanticscholar.org/paper/The-Association-of-Race-Ethnicity%2C-Dietary-Intake%2C-Lim-Davis/fa8377fa77f1242c8a49aa53baf21e4464d4deb4 
+
+However, due to sparsity in certain strata (e.g., Hispanic and bisexual subgroups), these variables introduced extreme weights and violated the positivity assumption. As no theoretically sound method for regrouping these categories was available, they were removed to prevent variance inflation. For marital status, similar sparsity was observed among 'widowed' and 'separated' respondents; however, these were successfully retained by collapsing them into a broader 'previously married' category
+
+
+```{r}
+table(dat$educ, dat$Y)
+
+dat <- dat %>%
+  mutate(educ = fct_collapse(educ,
+    "Lt_HighSchool" = c("8th Grade", "9 - 11th Grade")
+  )) # not enough 8th grade in the table
+
+table(dat$educ, dat$Y)
+
+
+# Check if any group has very few people
+table(dat$sex_orient, dat$A) 
+table(dat$sex_orient, dat$Y)
+# not enough bisexuals, so cannot infer
+
+table(dat$race, dat$Y)
+table(dat$race, dat$A)
+# not enough race representation, so cannot infer
+
+table(dat$marital, dat$Y)
+table(dat$marital, dat$A)
+
+# low group representation => combining them
+
+dat <- dat %>%
+  mutate(marital_collapsed = fct_collapse(marital,
+    "Married_Partner" = c("Married", "LivePartner"),
+    "Never_Married"   = c("NeverMarried"),
+    "Prev_Married"    = c("Divorced", "Separated", "Widowed")
+  ))
+
+table(dat$marital_collapsed, dat$Y)
+
+```
+
+# Naive Model
+
+We first estimate the association between physical activity and depression, without adjusting for any covariates. The naive estimate cannot be interpreted causally, because it ignores all (measured and unmeasured) confounders.
+
+```{r}
+ps_model <- glm(
+  A ~ age + gender + educ + income + marital_collapsed + smoke + TVscreentime + marijuana + alcohol,
+  data = dat,
+  family = binomial
+)
+
+summary(ps_model)
+```
+
+```{r}
+dat <- dat %>%
+  mutate(ps = predict(ps_model, type = "response"))
+
+summary(dat$ps)
+
+dat %>%
+  ggplot(aes(x = ps, fill = factor(A))) +
+  geom_histogram(alpha = 0.5, position = "identity", bins = 30) +
+  labs(
+    fill = "A (physically active)",
+    x = "Propensity score P(A=1|W)",
+    y = "Count",
+    title = "Propensity score overlap: active vs inactive"
+  ) +
+  theme_minimal()
+
+
+
+range(dat$ps)
+
+#
+dat <- dat %>%
+  mutate(ps_trim = pmin(pmax(ps, 0.05), 0.95))
+
+summary(dat$ps_trim)
+range(dat$ps_trim)
+sum(dat$ps != dat$ps_trim) #
+
+#
+dat %>%
+  ggplot(aes(x = ps_trim, fill = factor(A))) +
+  geom_histogram(alpha = 0.5, position = "identity", bins = 30) +
+  labs(
+    fill = "A (physically active)",
+    x = "Propensity score P(A=1|W)",
+    y = "Count",
+    title = "Propensity score overlap: active vs inactive (trimmed PS)"
+  ) +
+  theme_minimal()
+```
+
+# Positivity Assumption
+
+The propensity score summarizes into a single number how likely each person is to be physically active, given their covariates. Since this study is an observational study, we will create groups that are similar in their propensity scores helps mimic randomization, making treated and untreated individuals more comparable. Before that, we assessed the positivity assumption by inspecting the histograms of the estimated propensity scores by treatment status. The distributions for physically active and inactive participants show substantial overlap over a wide range of the propensity score (approximately 0.20 to 0.80), indicating that the positivity assumption is reasonably satisfied on the region of common support. However, there is limited overlap in the tails. Inactive participants are more concentrated at very low propensity scores, whereas active participants are more concentrated at very high scores. To reduce the influence of these extreme values, we truncated the estimated propensity scores to lie between 0.05 and 0.95. Truncation slightly shrinks the tails while preserving the main area of overlap.
+```{r}
+dat <- dat %>%
+  mutate(
+    w_iptw = if_else(A == 1, 1 / ps_trim, 1 / (1 - ps_trim))
+  )
+
+summary(dat$w_iptw)
+quantile(dat$w_iptw, probs = c(0.01, 0.99))
+
+fmla_cov <- A ~ age + gender + educ + income + marital_collapsed + smoke + TVscreentime + marijuana + alcohol
+
+bal_unweighted <- bal.tab(
+  fmla_cov,
+  data     = dat,
+  estimand = "ATE"
+)
+
+bal_weighted <- bal.tab(
+  fmla_cov,
+  data     = dat,
+  weights  = dat$w_iptw,
+  estimand = "ATE",
+  un       = TRUE
+)
+
+bal_unweighted
+bal_weighted
+
+love.plot(
+  bal_weighted,
+  var.order    = "unadjusted",
+  abs          = TRUE,
+  thresholds   = c(m = 0.1),
+  colors       = c("grey60", "black"),
+  shapes       = c(16, 1),
+  line         = TRUE,
+  sample.names = c("Unweighted", "IPTW")
+) +
+  theme_minimal() +
+  theme(
+    legend.position = "bottom",
+    legend.title    = element_blank()
+  )
+```
+
+# Assessment of IPTW
+
+We therefore gave the sample with weighting to create a population in which treatment is independent of observed covariates. Individuals who received a treatment level that was unlikely given their covariates receive a larger weight. By looking at the plot, it shows that IPTW greatly improved balance between physically active and inactive participants. In the unweighted sample, several covariates exhibited imbalances, with absolute standardized mean differences well above 0.1. After weighting, all absolute standardized mean differences were pulled close to zero, indicating good balance on the observed covariates across treatment groups.
+```{r}
+q_model <- glm(
+  Y ~ A + age + gender + educ + income + marital_collapsed + smoke + TVscreentime + marijuana + alcohol,
+  data = dat,
+  family = binomial
+)
+
+summary(q_model)
+```
+
+```{r}
+dat_A1 <- dat %>% mutate(A = 1)
+dat_A0 <- dat %>% mutate(A = 0)
+
+mu1 <- predict(q_model, newdata = dat_A1, type = "response") # P(Y=1|A=1,W)
+mu0 <- predict(q_model, newdata = dat_A0, type = "response") # P(Y=1|A=0,W)
+
+se_mean <- function(x) sd(x) / sqrt(length(x))
+
+gcomp_vals <- mu1 - mu0
+est_gcomp <- mean(gcomp_vals)
+se_gcomp <- se_mean(gcomp_vals)
+
+est_gcomp
+se_gcomp
+```
+# Outcome model
+
+Outcome model estimates the causal effect by modelling the conditional outcome. If this outcome model is correctly specified and there is not much of unmeasured confounding, we can use it to predict counterfactual outcome under each treatment level for every individual. In our case, we used the outcome model to predict the probability of depression if they were ALL active and if they ALL were inactive to compute the predicted ATE.
+
+```{r}
+fit_iptw <- glm(
+  Y ~ A,
+  data    = dat,
+  family  = binomial,
+  weights = w_iptw
+)
+
+summary(fit_iptw)
+
+p1_iptw <- predict(fit_iptw, newdata = new_A1, type = "response")
+p0_iptw <- predict(fit_iptw, newdata = new_A0, type = "response")
+
+est_iptw <- as.numeric(p1_iptw - p0_iptw)
+est_iptw
+```
+
+```{r}
+with(dat, {
+  A <- A
+  Y <- Y
+  e <- ps_trim
+
+  dr_term1 <- mu1 - mu0
+  dr_term2 <- A * (Y - mu1) / e
+  dr_term3 <- (1 - A) * (Y - mu0) / (1 - e)
+
+  dr_vals <- dr_term1 + dr_term2 - dr_term3
+
+  est_dr <- mean(dr_vals)
+  se_dr <- se_mean(dr_vals)
+
+  list(est_dr = est_dr, se_dr = se_dr)
+}) -> dr_out
+
+est_dr <- dr_out$est_dr
+se_dr <- dr_out$se_dr
+
+est_dr
+se_dr
+```
+# Double Robust
+We finally resorted to the augmented inverse probability weighting estimator that combines the outcome model and the propensity score model. It is consistent for the ATE if either the propensity score model or the outcome model (not necessarily both) is correctly specified.
+
+```{r}
+results <- tibble(
+  Method = c(
+    "Naive (unadjusted)",
+    "IPTW (PS-weighted)",
+    "Outcome model",
+    "Double robust"
+  ),
+  ATE_RD = c(est_naive, est_iptw, est_gcomp, est_dr),
+  SE = c(NA, NA, se_gcomp, se_dr)
+) %>%
+  mutate(
+    Lower = ATE_RD - 1.96 * SE,
+    Upper = ATE_RD + 1.96 * SE
+  )
+
+results
+```
+
+```{r}
+results %>%
+  ggplot(aes(x = ATE_RD, y = reorder(Method, ATE_RD))) +
+  geom_point(size = 3) +
+  geom_errorbarh(aes(xmin = Lower, xmax = Upper),
+    height = 0.2, na.rm = TRUE
+  ) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "red") +
+  labs(
+    title = "Estimated ATE of physical activity on depressive symptoms",
+    x     = "Risk difference in depression (A=1 vs A=0)",
+    y     = "Method"
+  ) +
+  theme_minimal()
+```
+
+# Comparision
+Across all methods, physical activity is consistently associated with a lower risk of depressive symptoms. 
+
+While the naive (unadjusted) estimator suggested a risk difference of approximately -6.8 percentage points, the causal inference models revealed an even stronger protective effect after rigorous adjustment.
+
+The IPTW and Double Robust estimators converged on a larger effect size, estimating a risk difference of approximately -8.9 percentage points (Double Robust RD: -0.090; 95% CI: -0.151 to -0.029)
+
+This indicates that physically active adults have roughly a 9% lower absolute risk of depression compared to inactive adults.
+
+The double robust estimator shows a similar point estimate but with a much larger SE, making its interval estimate less precise.
+
+```{r}
+library(NHANES)
+library(dplyr)
+
+
+# we are only interested in the relationship between physical activities and depression amongst adults above 20
+nh_all <- NHANES %>%
+  filter(
+    Age >= 20,
+    PhysActive %in% c("Yes", "No"),
+    !is.na(Depressed)
+  ) %>%
+  mutate(
+    # Exposure: Physical activities
+    A = if_else(PhysActive == "Yes", 1L, 0L),
+    # Outcome: Depression
+    Y = if_else(Depressed %in% c("Several", "Majority", "AlmostAll"), 1L, 0L)
+  )
+
+dim(nh_all)
+table(nh_all$A)
+table(nh_all$Y)
+
+
+# naive model with all variables in the dataset
+m_naive <- glm(Y ~ A, data = nh_all, family = binomial())
+b0 <- coef(m_naive)["A"] # log(Odds ratio) for A (exposure)
+OR0 <- exp(b0)
+
+# The variables that cannot be taken as confounders
+drop_vars <- c(
+  "A", "Y", # exposure and outcome
+  "PhysActive", "Depressed", # their original variables in the datasets
+  "ID", # ID number
+  "SurveyYr", # periodic effect is not very much meaningful
+  "SDMVPSU", "SDMVSTRA", # Sampling design variables
+  "WTINT2YR", "WTMEC2YR" # Weighting variables
+)
+
+#
+all_vars <- names(nh_all)
+
+# candidate confounder set
+cand_vars0 <- setdiff(all_vars, drop_vars)
+
+
+# filtering: At least 200 non missing values and also has at least two different values in obervations
+cand_vars <- cand_vars0[sapply(nh_all[cand_vars0], function(x) {
+  sum(!is.na(x)) >= 200 && length(unique(na.omit(x))) >= 2
+})]
+
+
+
+cie_res <- data.frame(
+  var       = cand_vars,
+  beta_A    = NA_real_,
+  CIE       = NA_real_,
+  n_nonmiss = NA_integer_
+)
+
+for (i in seq_along(cand_vars)) {
+  v <- cand_vars[i]
+
+
+  idx <- !is.na(nh_all[[v]]) & !is.na(nh_all$A) & !is.na(nh_all$Y)
+  n_i <- sum(idx)
+  cie_res$n_nonmiss[i] <- n_i
+
+  if (n_i < 200) next
+
+
+  fml <- as.formula(paste("Y ~ A +", v))
+
+  fit <- try(glm(fml, data = nh_all[idx, ], family = binomial()),
+    silent = TRUE
+  )
+
+  if (inherits(fit, "try-error")) next
+
+  b1 <- coef(fit)["A"]
+  if (is.na(b1)) next
+
+  cie_res$beta_A[i] <- b1
+  cie_res$CIE[i] <- abs(b1 - b0) / abs(b0)
+}
+
+
+cie_res <- cie_res[!is.na(cie_res$CIE), ]
+
+
+cie_res <- cie_res[order(-cie_res$CIE), ]
+
+cie_tab <- cie_res %>%
+  mutate(
+    logOR_A_naive = b0,
+    OR_A_naive    = exp(b0),
+    OR_A_adj      = exp(beta_A),
+    change_pct    = 100 * CIE
+  ) %>%
+  arrange(desc(change_pct))
+
+
+View(cie_tab)
+```
+
+# Appendix
+
+We first defined the sample in this dataset to adults aged above 20 year olds with non-missing information on physical activity and depressive symptoms. Starting from all remaining variables in the dataset, we excluded the exposure, outcome, survey design, and weighting variables for test whether they are confounders. We then kept as candidate covariates only those with at least 200 non-missing observations and more than one different value. For each candidate variable \(X\), we fitted a logistic regression model of the form \(Y \sim A + X\) and compared the estimated log odds ratio for \(A\) with that from the naive model \(Y \sim A\). The relative change in the exposure coefficient (we call it change in estimate) was used to rank variables by their potential confounding impact. In this step, each covariate was entered into the logistic model in its original scale (as a single linear term for continuous variables or a set of indicator variables for categorical covariates). Thus, the change in estimate metric relies on a simple parametric specification for the association between each covariate and the outcome. More flexible functional forms are also not considered in the other of our models. By looking at the results of CIE table, variables that produced large change in estimate values but lacked a plausible causal interpretation (such as, urine flow and volume, only female-related variables, and items that directly reflect depressive sympotoms) were not included in the adjustment set, because they are more likely to lie on the causal pathway or show similarity with the outcome variable rather than true confounders.
+
+All in all, we therefore recognize the adjusted outcome regression and IPTW estimates as our primary and more precise estimates of physical activity on depressive symptoms. The double robust estimator serves mainly a consistency check rather than the inference.
+
+```{r}
+beta_iptw <- coef(fit_iptw)["A"]
+se_iptw <- sqrt(vcov(fit_iptw)["A", "A"])
+
+OR_iptw <- exp(beta_iptw)
+lo_iptw <- exp(beta_iptw - 1.96 * se_iptw)
+hi_iptw <- exp(beta_iptw + 1.96 * se_iptw)
+
+OR_iptw
+lo_iptw
+hi_iptw
+
+library(EValue)
+
+evalues_iptw <- evalues.OR(
+  est  = as.numeric(OR_iptw),
+  lo   = as.numeric(lo_iptw),
+  hi   = as.numeric(hi_iptw),
+  true = 1,
+  rare = FALSE
+)
+
+evalues_iptw
+
+
+
+
+
+beta_q <- coef(q_model)["A"]
+se_q <- sqrt(vcov(q_model)["A", "A"])
+
+OR_q <- exp(beta_q)
+lo_q <- exp(beta_q - 1.96 * se_q)
+hi_q <- exp(beta_q + 1.96 * se_q)
+
+OR_q
+lo_q
+hi_q
+
+
+library(EValue)
+
+evalues_q <- evalues.OR(
+  est  = as.numeric(OR_q),
+  lo   = as.numeric(lo_q),
+  hi   = as.numeric(hi_q),
+  true = 1,
+  rare = FALSE
+)
+
+evalues_q
+
+
+
+with(dat, {
+  A <- A
+  Y <- Y
+  e <- ps_trim
+
+
+  Y1_dr_i <- mu1 + A * (Y - mu1) / e
+  Y0_dr_i <- mu0 + (1 - A) * (Y - mu0) / (1 - e)
+
+  p1_dr <- mean(Y1_dr_i)
+  p0_dr <- mean(Y0_dr_i)
+
+  RD_dr <- p1_dr - p0_dr
+  RR_dr <- p1_dr / p0_dr
+
+  list(
+    p1_dr = p1_dr,
+    p0_dr = p0_dr,
+    RD_dr = RD_dr,
+    RR_dr = RR_dr
+  )
+}) -> dr_marg
+
+dr_marg$RD_dr
+dr_marg$RR_dr
+
+library(EValue)
+
+evalues_dr <- evalues.RR(
+  est  = dr_marg$RR_dr,
+  true = 1
+)
+
+evalues_dr
+```
+
+Sensitivity analysis: based on E values, for the IPTW and outcome model estimates (RR = 0.73-0.75), an unmeasured confounder needs to be associated with both physical activity and depressive symptoms by a risk ratio of about 2.0 (1.98-2.06), above and beyond the measured covariates, to fully explain the observed association. For the IPTW estimate, a factor that changes these probabilities by about 32% (E value = 1.32) could weaken the evidence so that the effect is no longer different from zero, but very weak unmeasured confounding would not be enough to overturn our results.
